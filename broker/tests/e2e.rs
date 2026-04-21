@@ -154,3 +154,71 @@ fn test_join_post_history() {
         other => panic!("expected OkHistory, got {other:?}"),
     }
 }
+
+#[test]
+fn test_post_received_by_subscriber() {
+    let b = Broker::spawn(4);
+    let ctx = zmq::Context::new();
+    let alice_req = make_req(&ctx, &b.rep_addr);
+    let bob_req = make_req(&ctx, &b.rep_addr);
+
+    send_recv(&alice_req, &Request::Register { username: "alice".into() });
+    send_recv(&bob_req, &Request::Register { username: "bob".into() });
+
+    send_recv(
+        &alice_req,
+        &Request::Join {
+            username: "alice".into(),
+            room: "chat".into(),
+        },
+    );
+    send_recv(
+        &bob_req,
+        &Request::Join {
+            username: "bob".into(),
+            room: "chat".into(),
+        },
+    );
+
+    let bob_sub = make_sub(&ctx, &b.pub_addr, &["chat"]);
+
+    send_recv(
+        &alice_req,
+        &Request::Post {
+            username: "alice".into(),
+            room: "chat".into(),
+            text: "hey bob".into(),
+        },
+    );
+
+    let items = &mut [bob_sub.as_poll_item(zmq::POLLIN)];
+    zmq::poll(items, 2000).unwrap();
+    assert!(items[0].is_readable(), "bob did not receive event");
+    let raw = bob_sub.recv_string(0).unwrap().unwrap();
+    let ev = protocol::Event::decode(&raw).expect("unparseable event");
+    match ev {
+        protocol::Event::Message { username, text, .. } => {
+            assert_eq!(username, "alice");
+            assert_eq!(text, "hey bob");
+        }
+        other => panic!("expected Message event, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_post_not_member() {
+    let b = Broker::spawn(5);
+    let ctx = zmq::Context::new();
+    let req = make_req(&ctx, &b.rep_addr);
+
+    send_recv(&req, &Request::Register { username: "dave".into() });
+    let reply = send_recv(
+        &req,
+        &Request::Post {
+            username: "dave".into(),
+            room: "secret".into(),
+            text: "I shouldn't be here".into(),
+        },
+    );
+    assert!(matches!(reply, Reply::Err { .. }));
+}
