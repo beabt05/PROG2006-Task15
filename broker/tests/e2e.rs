@@ -86,6 +86,7 @@ fn send_recv(sock: &zmq::Socket, req: &Request) -> Reply {
     decode_reply(&raw).unwrap()
 }
 
+// Register a user and expect Ok
 #[test]
 fn test_register() {
     let b = Broker::spawn(1);
@@ -101,6 +102,7 @@ fn test_register() {
     assert!(reply.is_ok(), "expected Ok, got {reply:?}");
 }
 
+// Registering the same username twice should fail
 #[test]
 fn test_register_duplicate() {
     let b = Broker::spawn(2);
@@ -112,6 +114,7 @@ fn test_register_duplicate() {
     assert!(matches!(reply, Reply::Err { .. }), "expected Err for duplicate");
 }
 
+// Join a room, post a message, verify it appears in history
 #[test]
 fn test_join_post_history() {
     let b = Broker::spawn(3);
@@ -155,6 +158,8 @@ fn test_join_post_history() {
     }
 }
 
+
+// Alice posts, bob receives via PUB/SUB
 #[test]
 fn test_post_received_by_subscriber() {
     let b = Broker::spawn(4);
@@ -205,6 +210,8 @@ fn test_post_received_by_subscriber() {
     }
 }
 
+
+// Posting to a room the user has not joined should fail
 #[test]
 fn test_post_not_member() {
     let b = Broker::spawn(5);
@@ -223,6 +230,8 @@ fn test_post_not_member() {
     assert!(matches!(reply, Reply::Err { .. }));
 }
 
+
+// History limit is respected — only last n messages returned
 #[test]
 fn test_history_limit() {
     let b = Broker::spawn(6);
@@ -265,6 +274,8 @@ fn test_history_limit() {
     }
 }
 
+
+// A new joiner can fetch history posted before they joined
 #[test]
 fn test_history_for_new_joiner() {
     let b = Broker::spawn(7);
@@ -314,6 +325,8 @@ fn test_history_for_new_joiner() {
     }
 }
 
+
+// ListUsers returns all registered users
 #[test]
 fn test_list_users() {
     let b = Broker::spawn(8);
@@ -334,6 +347,8 @@ fn test_list_users() {
     }
 }
 
+
+// User is evicted after presence TTL expires
 #[test]
 fn test_presence_expiry() {
     let b = Broker::spawn(9);
