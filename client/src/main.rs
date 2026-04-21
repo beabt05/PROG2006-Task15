@@ -19,6 +19,7 @@ struct Args {
     ping_interval: u64,
 }
 
+// ZMQ REQ socket wrapper — sends a request and waits for a reply
 struct Conn {
     socket: zmq::Socket,
 }
@@ -38,6 +39,7 @@ impl Conn {
             .send(json.as_bytes(), 0)
             .map_err(|e| format!("send error: {e}"))?;
 
+        // Wait up to 5 s for a reply
         let items = &mut [self.socket.as_poll_item(zmq::POLLIN)];
         zmq::poll(items, 5000).map_err(|e| format!("poll: {e}"))?;
         if !items[0].is_readable() {
@@ -53,6 +55,7 @@ impl Conn {
     }
 }
 
+// Subscriber thread — listens for events on rooms the user has joined
 fn run_subscriber(ctx: zmq::Context, pub_addr: String, rooms: Arc<Mutex<Vec<String>>>) {
     let sub = ctx.socket(zmq::SUB).expect("SUB socket");
     sub.connect(&pub_addr)
@@ -61,6 +64,7 @@ fn run_subscriber(ctx: zmq::Context, pub_addr: String, rooms: Arc<Mutex<Vec<Stri
     let mut subscribed: Vec<String> = Vec::new();
 
     loop {
+        // Update ZMQ subscriptions to match current room list
         {
             let current = rooms.lock().unwrap().clone();
             for r in &current {
@@ -100,6 +104,7 @@ fn run_subscriber(ctx: zmq::Context, pub_addr: String, rooms: Arc<Mutex<Vec<Stri
             _ => continue,
         };
 
+        // Print the event to stdout based on its type
         match Event::decode(&raw) {
             Some(Event::Message { room, username, text, ts: _ }) => {
                 println!("[{room}] {username}: {text}")
@@ -119,6 +124,7 @@ fn run_subscriber(ctx: zmq::Context, pub_addr: String, rooms: Arc<Mutex<Vec<Stri
     }
 }
 
+// Heartbeat thread — sends a ping every interval to keep presence alive
 fn run_heartbeat(ctx: zmq::Context, rep_addr: String, username: String, interval: u64) {
     let conn = Conn::new(&ctx, &rep_addr);
     loop {
@@ -133,6 +139,7 @@ fn run_heartbeat(ctx: zmq::Context, rep_addr: String, username: String, interval
     }
 }
 
+// Print available commands to stdout
 fn print_help() {
     println!(
         r#"Commands:
@@ -155,6 +162,7 @@ fn main() {
     let ctx = zmq::Context::new();
     let conn = Conn::new(&ctx, &args.rep_addr);
 
+    // Register user on startup
     let reg = Request::Register {
         username: args.username.clone(),
     };
@@ -170,9 +178,10 @@ fn main() {
 
     print_help();
 
+    // Shared room list used by the subscriber thread to manage subscriptions
     let rooms: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
-    // Spawn subscriber thread
+    // Spawn background threads for events and heartbeat
     {
         let ctx2 = ctx.clone();
         let pub_addr = args.pub_addr.clone();
@@ -180,7 +189,6 @@ fn main() {
         thread::spawn(move || run_subscriber(ctx2, pub_addr, rooms2));
     }
 
-    // Spawn heartbeat thread
     {
         let ctx3 = ctx.clone();
         let rep_addr = args.rep_addr.clone();
@@ -231,6 +239,7 @@ fn main() {
                         };
                         match conn.send(&req) {
                             Ok(Reply::Ok) => {
+                                // Track joined room for subscriber thread
                                 rooms.lock().unwrap().push(room.clone());
                                 if active_room.is_none() {
                                     active_room = Some(room.clone());
@@ -254,6 +263,7 @@ fn main() {
                         };
                         match conn.send(&req) {
                             Ok(Reply::Ok) => {
+                                // Remove from shared room list
                                 rooms.lock().unwrap().retain(|r| r != &room);
                                 if active_room.as_deref() == Some(&room) {
                                     active_room = None;
@@ -339,6 +349,7 @@ fn main() {
                 other => println!("unknown command '{other}', type /help"),
             }
         } else {
+            // Bare text goes to the active room
             match &active_room {
                 Some(room) => {
                     let req = Request::Post {
