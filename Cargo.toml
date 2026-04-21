@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "broker",
+    "client",
+    "protocol",
+]
+resolver = "2"
