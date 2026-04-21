@@ -1,11 +1,10 @@
 use clap::Parser;
-use log::{error, info};
+use log::{error, info, warn};
 use redis::Commands;
 use protocol::{
     Event, Reply, Request, StoredMessage, UserInfo,
     decode_request, encode_reply,
 };
-
 
 #[derive(Parser)]
 #[command(name = "broker", about = "Chat broker")]
@@ -19,7 +18,6 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     presence_ttl: u64,
 }
-
 
 fn key_users() -> &'static str {
     "chat:users"
@@ -57,7 +55,6 @@ fn publish_event(pub_sock: &zmq::Socket, ev: &Event) {
     }
 }
 
-
 fn handle_register(con: &mut redis::Connection, username: &str) -> Reply {
     let exists: bool = con.hexists(key_users(), username).unwrap_or(false);
     if exists {
@@ -90,7 +87,6 @@ fn handle_join(
     let _: () = con
         .sadd(key_user_rooms(username), room)
         .unwrap_or_else(|e| { error!("redis sadd rooms: {e}"); });
-
     publish_event(
         pub_sock,
         &Event::Joined {
@@ -146,7 +142,6 @@ fn handle_post(
     let _: () = con
         .hset(key_users(), username, ts)
         .unwrap_or_else(|e| { error!("redis hset: {e}"); });
-
     let msg = StoredMessage {
         username: username.to_owned(),
         text: text.to_owned(),
@@ -159,7 +154,6 @@ fn handle_post(
     let _: () = con
         .ltrim(key_room_history(room), -HISTORY_MAX, -1)
         .unwrap_or_else(|e| { error!("redis ltrim: {e}"); });
-
     publish_event(
         pub_sock,
         &Event::Message {
@@ -216,6 +210,38 @@ fn handle_ping(
     Reply::Ok
 }
 
+fn sweep_presence(con: &mut redis::Connection, pub_sock: &zmq::Socket) {
+    let all: std::collections::HashMap<String, u64> =
+        con.hgetall(key_users()).unwrap_or_default();
+    for username in all.keys() {
+        let alive: bool = con
+            .exists(key_presence(username))
+            .unwrap_or(false);
+        if !alive {
+            let rooms: Vec<String> = con
+                .smembers(key_user_rooms(username))
+                .unwrap_or_default();
+            for room in &rooms {
+                let _: () = con
+                    .srem(key_room_members(room), username.as_str())
+                    .unwrap_or_else(|e| { error!("evict srem: {e}"); });
+                publish_event(
+                    pub_sock,
+                    &Event::Evicted {
+                        room: room.clone(),
+                        username: username.clone(),
+                    },
+                );
+                warn!("evicted '{username}' from '{room}' (presence expired)");
+            }
+            if !rooms.is_empty() {
+                let _: () = con
+                    .del(key_user_rooms(username))
+                    .unwrap_or_else(|e| { error!("evict del: {e}"); });
+            }
+        }
+    }
+}
 
 fn main() {
     env_logger::init();
@@ -238,15 +264,19 @@ fn main() {
         .bind(&args.pub_addr)
         .unwrap_or_else(|e| panic!("PUB bind {}: {e}", args.pub_addr));
 
-    info!(
-        "broker listening: REP={} PUB={}",
-        args.rep_addr, args.pub_addr
-    );
+    info!("broker listening: REP={} PUB={}", args.rep_addr, args.pub_addr);
 
     let items = &mut [rep.as_poll_item(zmq::POLLIN)];
+    let sweep_interval_secs: u64 = 5;
+    let mut last_sweep = now_secs();
 
     loop {
-        zmq::poll(items, 5000).unwrap_or(0);
+        zmq::poll(items, (sweep_interval_secs * 1000) as i64).unwrap_or(0);
+
+        if now_secs() - last_sweep >= sweep_interval_secs {
+            sweep_presence(&mut con, &pub_sock);
+            last_sweep = now_secs();
+        }
 
         if items[0].is_readable() {
             let msg = match rep.recv_string(0) {
