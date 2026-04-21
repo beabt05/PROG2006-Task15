@@ -1,5 +1,5 @@
 use clap::Parser;
-use log::{error, warn};
+use log::{error, info, warn};
 use protocol::{Event, Reply, Request, decode_reply, encode_request};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
@@ -61,7 +61,6 @@ fn run_subscriber(ctx: zmq::Context, pub_addr: String, rooms: Arc<Mutex<Vec<Stri
     let mut subscribed: Vec<String> = Vec::new();
 
     loop {
-        // Update subscriptions based on current room list
         {
             let current = rooms.lock().unwrap().clone();
             for r in &current {
@@ -120,6 +119,20 @@ fn run_subscriber(ctx: zmq::Context, pub_addr: String, rooms: Arc<Mutex<Vec<Stri
     }
 }
 
+fn run_heartbeat(ctx: zmq::Context, rep_addr: String, username: String, interval: u64) {
+    let conn = Conn::new(&ctx, &rep_addr);
+    loop {
+        thread::sleep(Duration::from_secs(interval));
+        let req = Request::Ping {
+            username: username.clone(),
+        };
+        match conn.send(&req) {
+            Ok(_) => info!("heartbeat ok"),
+            Err(e) => error!("heartbeat failed: {e}"),
+        }
+    }
+}
+
 fn print_help() {
     println!(
         r#"Commands:
@@ -165,6 +178,15 @@ fn main() {
         let pub_addr = args.pub_addr.clone();
         let rooms2 = Arc::clone(&rooms);
         thread::spawn(move || run_subscriber(ctx2, pub_addr, rooms2));
+    }
+
+    // Spawn heartbeat thread
+    {
+        let ctx3 = ctx.clone();
+        let rep_addr = args.rep_addr.clone();
+        let username = args.username.clone();
+        let interval = args.ping_interval;
+        thread::spawn(move || run_heartbeat(ctx3, rep_addr, username, interval));
     }
 
     let stdin = std::io::stdin();
