@@ -1,3 +1,91 @@
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use protocol::{Reply, Request, decode_reply, encode_request};
+
+static NEXT_PORT: AtomicU16 = AtomicU16::new(15100);
+
+fn alloc_ports() -> (u16, u16) {
+    let base = NEXT_PORT.fetch_add(2, Ordering::SeqCst);
+    (base, base + 1)
+}
+
+struct Broker {
+    child: Child,
+    rep_addr: String,
+    pub_addr: String,
+}
+
+impl Broker {
+    fn spawn(db_index: u8) -> Self {
+        let (rep_port, pub_port) = alloc_ports();
+        let rep_addr = format!("tcp://127.0.0.1:{rep_port}");
+        let pub_addr = format!("tcp://127.0.0.1:{pub_port}");
+        let redis_url = format!("redis://127.0.0.1:6379/{db_index}");
+
+        let flush_client = redis::Client::open(redis_url.as_str()).unwrap();
+        let mut flush_con = flush_client.get_connection().unwrap();
+        let _: () = redis::cmd("FLUSHDB").query(&mut flush_con).unwrap();
+
+        let binary = env!("CARGO_BIN_EXE_broker");
+        let child = Command::new(binary)
+            .arg("--rep-addr")
+            .arg(format!("tcp://*:{rep_port}"))
+            .arg("--pub-addr")
+            .arg(format!("tcp://*:{pub_port}"))
+            .arg("--redis-url")
+            .arg(&redis_url)
+            .arg("--presence-ttl")
+            .arg("3")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn broker binary");
+
+        thread::sleep(Duration::from_millis(300));
+
+        Self {
+            child,
+            rep_addr,
+            pub_addr,
+        }
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn make_req(ctx: &zmq::Context, addr: &str) -> zmq::Socket {
+    let s = ctx.socket(zmq::REQ).unwrap();
+    s.connect(addr).unwrap();
+    s
+}
+
+fn make_sub(ctx: &zmq::Context, addr: &str, topics: &[&str]) -> zmq::Socket {
+    let s = ctx.socket(zmq::SUB).unwrap();
+    s.connect(addr).unwrap();
+    for t in topics {
+        s.set_subscribe(t.as_bytes()).unwrap();
+    }
+    thread::sleep(Duration::from_millis(100));
+    s
+}
+
+fn send_recv(sock: &zmq::Socket, req: &Request) -> Reply {
+    sock.send(encode_request(req).as_bytes(), 0).unwrap();
+    let items = &mut [sock.as_poll_item(zmq::POLLIN)];
+    zmq::poll(items, 3000).unwrap();
+    assert!(items[0].is_readable(), "broker did not reply");
+    let raw = sock.recv_string(0).unwrap().unwrap();
+    decode_reply(&raw).unwrap()
+}
+
 #[test]
 fn test_register() {
     let b = Broker::spawn(1);
