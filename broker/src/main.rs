@@ -216,13 +216,87 @@ fn handle_ping(
     Reply::Ok
 }
 
+
 fn main() {
     env_logger::init();
     let args = Args::parse();
 
     let redis_client = redis::Client::open(args.redis_url.as_str())
         .expect("invalid Redis URL");
-    let mut _con = redis_client
+    let mut con = redis_client
         .get_connection()
         .expect("cannot connect to Redis");
+
+    let ctx = zmq::Context::new();
+
+    let rep = ctx.socket(zmq::REP).expect("REP socket");
+    rep.bind(&args.rep_addr)
+        .unwrap_or_else(|e| panic!("REP bind {}: {e}", args.rep_addr));
+
+    let pub_sock = ctx.socket(zmq::PUB).expect("PUB socket");
+    pub_sock
+        .bind(&args.pub_addr)
+        .unwrap_or_else(|e| panic!("PUB bind {}: {e}", args.pub_addr));
+
+    info!(
+        "broker listening: REP={} PUB={}",
+        args.rep_addr, args.pub_addr
+    );
+
+    let items = &mut [rep.as_poll_item(zmq::POLLIN)];
+
+    loop {
+        zmq::poll(items, 5000).unwrap_or(0);
+
+        if items[0].is_readable() {
+            let msg = match rep.recv_string(0) {
+                Ok(Ok(s)) => s,
+                Ok(Err(_)) => {
+                    error!("non-UTF8 frame received");
+                    let _ = rep.send(encode_reply(&Reply::err("non-UTF8 frame")).as_bytes(), 0);
+                    continue;
+                }
+                Err(e) => {
+                    error!("recv error: {e}");
+                    continue;
+                }
+            };
+
+            let req = match decode_request(&msg) {
+                Ok(r) => r,
+                Err(e) => {
+                    let reply = Reply::err(format!("bad request: {e}"));
+                    let _ = rep.send(encode_reply(&reply).as_bytes(), 0);
+                    continue;
+                }
+            };
+
+            let reply = match req {
+                Request::Register { ref username } => {
+                    handle_register(&mut con, username)
+                }
+                Request::Join { ref username, ref room } => {
+                    handle_join(&mut con, &pub_sock, username, room, args.presence_ttl)
+                }
+                Request::Leave { ref username, ref room } => {
+                    handle_leave(&mut con, &pub_sock, username, room)
+                }
+                Request::Post { ref username, ref room, ref text } => {
+                    handle_post(&mut con, &pub_sock, username, room, text, args.presence_ttl)
+                }
+                Request::ListUsers {} => handle_list_users(&mut con),
+                Request::ListRooms { ref username } => {
+                    handle_list_rooms(&mut con, username)
+                }
+                Request::History { ref room, limit } => {
+                    handle_history(&mut con, room, limit)
+                }
+                Request::Ping { ref username } => {
+                    handle_ping(&mut con, username, args.presence_ttl)
+                }
+            };
+
+            let _ = rep.send(encode_reply(&reply).as_bytes(), 0);
+        }
+    }
 }
