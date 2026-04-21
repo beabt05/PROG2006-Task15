@@ -1,87 +1,68 @@
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::thread;
-use std::time::Duration;
+#[test]
+fn test_register() {
+    let b = Broker::spawn(1);
+    let ctx = zmq::Context::new();
+    let req = make_req(&ctx, &b.rep_addr);
 
-use protocol::{Reply, Request, decode_reply, encode_request};
-
-static NEXT_PORT: AtomicU16 = AtomicU16::new(15100);
-
-fn alloc_ports() -> (u16, u16) {
-    let base = NEXT_PORT.fetch_add(2, Ordering::SeqCst);
-    (base, base + 1)
+    let reply = send_recv(
+        &req,
+        &Request::Register {
+            username: "alice".into(),
+        },
+    );
+    assert!(reply.is_ok(), "expected Ok, got {reply:?}");
 }
 
-struct Broker {
-    child: Child,
-    rep_addr: String,
-    pub_addr: String,
+#[test]
+fn test_register_duplicate() {
+    let b = Broker::spawn(2);
+    let ctx = zmq::Context::new();
+    let req = make_req(&ctx, &b.rep_addr);
+
+    send_recv(&req, &Request::Register { username: "bob".into() });
+    let reply = send_recv(&req, &Request::Register { username: "bob".into() });
+    assert!(matches!(reply, Reply::Err { .. }), "expected Err for duplicate");
 }
 
-impl Broker {
-    fn spawn(db_index: u8) -> Self {
-        let (rep_port, pub_port) = alloc_ports();
-        let rep_addr = format!("tcp://127.0.0.1:{rep_port}");
-        let pub_addr = format!("tcp://127.0.0.1:{pub_port}");
-        let redis_url = format!("redis://127.0.0.1:6379/{db_index}");
+#[test]
+fn test_join_post_history() {
+    let b = Broker::spawn(3);
+    let ctx = zmq::Context::new();
+    let req = make_req(&ctx, &b.rep_addr);
 
-        let flush_client = redis::Client::open(redis_url.as_str()).unwrap();
-        let mut flush_con = flush_client.get_connection().unwrap();
-        let _: () = redis::cmd("FLUSHDB").query(&mut flush_con).unwrap();
+    send_recv(&req, &Request::Register { username: "carol".into() });
+    let join = send_recv(
+        &req,
+        &Request::Join {
+            username: "carol".into(),
+            room: "general".into(),
+        },
+    );
+    assert!(join.is_ok());
 
-        let binary = env!("CARGO_BIN_EXE_broker");
-        let child = Command::new(binary)
-            .arg("--rep-addr")
-            .arg(format!("tcp://*:{rep_port}"))
-            .arg("--pub-addr")
-            .arg(format!("tcp://*:{pub_port}"))
-            .arg("--redis-url")
-            .arg(&redis_url)
-            .arg("--presence-ttl")
-            .arg("3")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn broker binary");
+    let post = send_recv(
+        &req,
+        &Request::Post {
+            username: "carol".into(),
+            room: "general".into(),
+            text: "hello world".into(),
+        },
+    );
+    assert!(post.is_ok());
 
-        thread::sleep(Duration::from_millis(300));
-
-        Self {
-            child,
-            rep_addr,
-            pub_addr,
+    let hist = send_recv(
+        &req,
+        &Request::History {
+            room: "general".into(),
+            limit: 10,
+        },
+    );
+    match hist {
+        Reply::OkHistory { messages } => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].username, "carol");
+            assert_eq!(messages[0].text, "hello world");
         }
+        other => panic!("expected OkHistory, got {other:?}"),
     }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn make_req(ctx: &zmq::Context, addr: &str) -> zmq::Socket {
-    let s = ctx.socket(zmq::REQ).unwrap();
-    s.connect(addr).unwrap();
-    s
-}
-
-fn make_sub(ctx: &zmq::Context, addr: &str, topics: &[&str]) -> zmq::Socket {
-    let s = ctx.socket(zmq::SUB).unwrap();
-    s.connect(addr).unwrap();
-    for t in topics {
-        s.set_subscribe(t.as_bytes()).unwrap();
-    }
-    thread::sleep(Duration::from_millis(100));
-    s
-}
-
-fn send_recv(sock: &zmq::Socket, req: &Request) -> Reply {
-    sock.send(encode_request(req).as_bytes(), 0).unwrap();
-    let items = &mut [sock.as_poll_item(zmq::POLLIN)];
-    zmq::poll(items, 3000).unwrap();
-    assert!(items[0].is_readable(), "broker did not reply");
-    let raw = sock.recv_string(0).unwrap().unwrap();
-    decode_reply(&raw).unwrap()
 }
