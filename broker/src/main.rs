@@ -125,6 +125,97 @@ fn handle_leave(
     Reply::Ok
 }
 
+fn handle_post(
+    con: &mut redis::Connection,
+    pub_sock: &zmq::Socket,
+    username: &str,
+    room: &str,
+    text: &str,
+    presence_ttl: u64,
+) -> Reply {
+    let member: bool = con
+        .sismember(key_room_members(room), username)
+        .unwrap_or(false);
+    if !member {
+        return Reply::err(format!("'{username}' is not a member of '{room}'"));
+    }
+    let ts = now_secs();
+    let _: () = con
+        .set_ex(key_presence(username), "1", presence_ttl)
+        .unwrap_or_else(|e| { error!("redis set_ex: {e}"); });
+    let _: () = con
+        .hset(key_users(), username, ts)
+        .unwrap_or_else(|e| { error!("redis hset: {e}"); });
+
+    let msg = StoredMessage {
+        username: username.to_owned(),
+        text: text.to_owned(),
+        ts,
+    };
+    let encoded = serde_json::to_string(&msg).unwrap();
+    let _: () = con
+        .rpush(key_room_history(room), &encoded)
+        .unwrap_or_else(|e| { error!("redis rpush: {e}"); });
+    let _: () = con
+        .ltrim(key_room_history(room), -HISTORY_MAX, -1)
+        .unwrap_or_else(|e| { error!("redis ltrim: {e}"); });
+
+    publish_event(
+        pub_sock,
+        &Event::Message {
+            room: room.to_owned(),
+            username: username.to_owned(),
+            text: text.to_owned(),
+            ts,
+        },
+    );
+    Reply::Ok
+}
+
+fn handle_list_users(con: &mut redis::Connection) -> Reply {
+    let all: std::collections::HashMap<String, u64> =
+        con.hgetall(key_users()).unwrap_or_default();
+    let users: Vec<UserInfo> = all
+        .into_iter()
+        .map(|(username, last_seen)| UserInfo { username, last_seen })
+        .collect();
+    Reply::OkUsers { users }
+}
+
+fn handle_list_rooms(con: &mut redis::Connection, username: &str) -> Reply {
+    let rooms: Vec<String> = con
+        .smembers(key_user_rooms(username))
+        .unwrap_or_default();
+    Reply::OkRooms { rooms }
+}
+
+fn handle_history(con: &mut redis::Connection, room: &str, limit: u32) -> Reply {
+    let cap = (limit as isize).min(HISTORY_MAX);
+    let raw: Vec<String> = con
+        .lrange(key_room_history(room), -cap, -1)
+        .unwrap_or_default();
+    let messages: Vec<StoredMessage> = raw
+        .iter()
+        .filter_map(|s| serde_json::from_str(s).ok())
+        .collect();
+    Reply::OkHistory { messages }
+}
+
+fn handle_ping(
+    con: &mut redis::Connection,
+    username: &str,
+    presence_ttl: u64,
+) -> Reply {
+    let ts = now_secs();
+    let _: () = con
+        .hset(key_users(), username, ts)
+        .unwrap_or_else(|e| { error!("redis hset: {e}"); });
+    let _: () = con
+        .set_ex(key_presence(username), "1", presence_ttl)
+        .unwrap_or_else(|e| { error!("redis set_ex: {e}"); });
+    Reply::Ok
+}
+
 fn main() {
     env_logger::init();
     let args = Args::parse();
