@@ -222,3 +222,151 @@ fn test_post_not_member() {
     );
     assert!(matches!(reply, Reply::Err { .. }));
 }
+
+#[test]
+fn test_history_limit() {
+    let b = Broker::spawn(6);
+    let ctx = zmq::Context::new();
+    let req = make_req(&ctx, &b.rep_addr);
+
+    send_recv(&req, &Request::Register { username: "eve".into() });
+    send_recv(
+        &req,
+        &Request::Join {
+            username: "eve".into(),
+            room: "log".into(),
+        },
+    );
+
+    for i in 0..10 {
+        send_recv(
+            &req,
+            &Request::Post {
+                username: "eve".into(),
+                room: "log".into(),
+                text: format!("msg {i}"),
+            },
+        );
+    }
+
+    let hist = send_recv(
+        &req,
+        &Request::History {
+            room: "log".into(),
+            limit: 5,
+        },
+    );
+    match hist {
+        Reply::OkHistory { messages } => {
+            assert_eq!(messages.len(), 5);
+            assert_eq!(messages[4].text, "msg 9");
+        }
+        other => panic!("expected OkHistory, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_history_for_new_joiner() {
+    let b = Broker::spawn(7);
+    let ctx = zmq::Context::new();
+    let req1 = make_req(&ctx, &b.rep_addr);
+    let req2 = make_req(&ctx, &b.rep_addr);
+
+    send_recv(&req1, &Request::Register { username: "iris".into() });
+    send_recv(
+        &req1,
+        &Request::Join {
+            username: "iris".into(),
+            room: "news".into(),
+        },
+    );
+    send_recv(
+        &req1,
+        &Request::Post {
+            username: "iris".into(),
+            room: "news".into(),
+            text: "breaking news".into(),
+        },
+    );
+
+    send_recv(&req2, &Request::Register { username: "jack".into() });
+    send_recv(
+        &req2,
+        &Request::Join {
+            username: "jack".into(),
+            room: "news".into(),
+        },
+    );
+
+    let hist = send_recv(
+        &req2,
+        &Request::History {
+            room: "news".into(),
+            limit: 10,
+        },
+    );
+    match hist {
+        Reply::OkHistory { messages } => {
+            assert!(!messages.is_empty(), "jack should see history");
+            assert_eq!(messages[0].text, "breaking news");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn test_list_users() {
+    let b = Broker::spawn(8);
+    let ctx = zmq::Context::new();
+    let req = make_req(&ctx, &b.rep_addr);
+
+    send_recv(&req, &Request::Register { username: "grace".into() });
+    send_recv(&req, &Request::Register { username: "henry".into() });
+
+    let reply = send_recv(&req, &Request::ListUsers {});
+    match reply {
+        Reply::OkUsers { users } => {
+            let names: Vec<_> = users.iter().map(|u| u.username.as_str()).collect();
+            assert!(names.contains(&"grace"));
+            assert!(names.contains(&"henry"));
+        }
+        other => panic!("expected OkUsers, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_presence_expiry() {
+    let b = Broker::spawn(9);
+    let ctx = zmq::Context::new();
+    let req = make_req(&ctx, &b.rep_addr);
+
+    send_recv(&req, &Request::Register { username: "frank".into() });
+    send_recv(
+        &req,
+        &Request::Join {
+            username: "frank".into(),
+            room: "lobby".into(),
+        },
+    );
+
+    let sub = make_sub(&ctx, &b.pub_addr, &["lobby"]);
+
+    thread::sleep(Duration::from_secs(10));
+
+    let mut saw_evicted = false;
+    for _ in 0..20 {
+        let items = &mut [sub.as_poll_item(zmq::POLLIN)];
+        zmq::poll(items, 500).unwrap();
+        if !items[0].is_readable() {
+            continue;
+        }
+        let raw = sub.recv_string(0).unwrap().unwrap();
+        if let Some(ev) = protocol::Event::decode(&raw) {
+            if matches!(ev, protocol::Event::Evicted { ref username, .. } if username == "frank") {
+                saw_evicted = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_evicted, "did not receive Evicted event for frank");
+}
