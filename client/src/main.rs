@@ -1,6 +1,10 @@
 use clap::Parser;
-use log::error;
-use protocol::{Reply, Request, decode_reply, encode_request};
+use log::{error, warn};
+use protocol::{Event, Reply, Request, decode_reply, encode_request};
+use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(name = "client", about = "Chat client")]
@@ -49,6 +53,73 @@ impl Conn {
     }
 }
 
+fn run_subscriber(ctx: zmq::Context, pub_addr: String, rooms: Arc<Mutex<Vec<String>>>) {
+    let sub = ctx.socket(zmq::SUB).expect("SUB socket");
+    sub.connect(&pub_addr)
+        .unwrap_or_else(|e| panic!("SUB connect {pub_addr}: {e}"));
+
+    let mut subscribed: Vec<String> = Vec::new();
+
+    loop {
+        // Update subscriptions based on current room list
+        {
+            let current = rooms.lock().unwrap().clone();
+            for r in &current {
+                if !subscribed.contains(r) {
+                    sub.set_subscribe(r.as_bytes())
+                        .unwrap_or_else(|e| error!("subscribe '{r}': {e}"));
+                    subscribed.push(r.clone());
+                }
+            }
+            subscribed.retain(|r| {
+                if current.contains(r) {
+                    true
+                } else {
+                    sub.set_unsubscribe(r.as_bytes())
+                        .unwrap_or_else(|e| error!("unsubscribe '{r}': {e}"));
+                    false
+                }
+            });
+        }
+
+        let items = &mut [sub.as_poll_item(zmq::POLLIN)];
+        match zmq::poll(items, 500) {
+            Ok(_) => {}
+            Err(e) => {
+                error!("SUB poll: {e}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        }
+
+        if !items[0].is_readable() {
+            continue;
+        }
+
+        let raw = match sub.recv_string(0) {
+            Ok(Ok(s)) => s,
+            _ => continue,
+        };
+
+        match Event::decode(&raw) {
+            Some(Event::Message { room, username, text, ts: _ }) => {
+                println!("[{room}] {username}: {text}")
+            }
+            Some(Event::Joined { room, username }) => {
+                println!("*** {username} joined {room}")
+            }
+            Some(Event::Left { room, username }) => {
+                println!("*** {username} left {room}")
+            }
+            Some(Event::Evicted { room, username }) => {
+                println!("*** {username} was evicted from {room} (timeout)")
+            }
+            None => warn!("unparseable event: {raw:?}"),
+        }
+        let _ = std::io::stdout().flush();
+    }
+}
+
 fn print_help() {
     println!(
         r#"Commands:
@@ -86,11 +157,18 @@ fn main() {
 
     print_help();
 
+    let rooms: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Spawn subscriber thread
+    {
+        let ctx2 = ctx.clone();
+        let pub_addr = args.pub_addr.clone();
+        let rooms2 = Arc::clone(&rooms);
+        thread::spawn(move || run_subscriber(ctx2, pub_addr, rooms2));
+    }
+
     let stdin = std::io::stdin();
     let mut active_room: Option<String> = None;
-
-    use std::io::BufRead;
-    use std::io::Write;
 
     print!("> ");
     let _ = std::io::stdout().flush();
@@ -131,6 +209,7 @@ fn main() {
                         };
                         match conn.send(&req) {
                             Ok(Reply::Ok) => {
+                                rooms.lock().unwrap().push(room.clone());
                                 if active_room.is_none() {
                                     active_room = Some(room.clone());
                                 }
@@ -153,6 +232,7 @@ fn main() {
                         };
                         match conn.send(&req) {
                             Ok(Reply::Ok) => {
+                                rooms.lock().unwrap().retain(|r| r != &room);
                                 if active_room.as_deref() == Some(&room) {
                                     active_room = None;
                                 }
@@ -180,8 +260,8 @@ fn main() {
                         username: args.username.clone(),
                     };
                     match conn.send(&req) {
-                        Ok(Reply::OkRooms { rooms }) => {
-                            println!("Your rooms: {}", rooms.join(", "));
+                        Ok(Reply::OkRooms { rooms: rs }) => {
+                            println!("Your rooms: {}", rs.join(", "));
                         }
                         Ok(Reply::Err { reason }) => println!("Error: {reason}"),
                         Ok(r) => println!("unexpected: {r:?}"),
