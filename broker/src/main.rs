@@ -1,6 +1,11 @@
 use clap::Parser;
-use log::error;
+use log::{error, info};
 use redis::Commands;
+use protocol::{
+    Event, Reply, Request, StoredMessage, UserInfo,
+    decode_request, encode_reply,
+};
+
 
 #[derive(Parser)]
 #[command(name = "broker", about = "Chat broker")]
@@ -43,6 +48,81 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+fn publish_event(pub_sock: &zmq::Socket, ev: &Event) {
+    let frame = ev.encode();
+    if let Err(e) = pub_sock.send(frame.as_bytes(), 0) {
+        error!("PUB send error: {e}");
+    }
+}
+
+
+fn handle_register(con: &mut redis::Connection, username: &str) -> Reply {
+    let exists: bool = con.hexists(key_users(), username).unwrap_or(false);
+    if exists {
+        return Reply::err(format!("username '{username}' already taken"));
+    }
+    let ts = now_secs();
+    let _: () = con
+        .hset(key_users(), username, ts)
+        .unwrap_or_else(|e| { error!("redis hset: {e}"); });
+    info!("registered user '{username}'");
+    Reply::Ok
+}
+
+fn handle_join(
+    con: &mut redis::Connection,
+    pub_sock: &zmq::Socket,
+    username: &str,
+    room: &str,
+    presence_ttl: u64,
+) -> Reply {
+    if !con.hexists::<_, _, bool>(key_users(), username).unwrap_or(false) {
+        return Reply::err("unknown user — register first");
+    }
+    let _: () = con
+        .set_ex(key_presence(username), "1", presence_ttl)
+        .unwrap_or_else(|e| { error!("redis set_ex: {e}"); });
+    let _: () = con
+        .sadd(key_room_members(room), username)
+        .unwrap_or_else(|e| { error!("redis sadd members: {e}"); });
+    let _: () = con
+        .sadd(key_user_rooms(username), room)
+        .unwrap_or_else(|e| { error!("redis sadd rooms: {e}"); });
+
+    publish_event(
+        pub_sock,
+        &Event::Joined {
+            room: room.to_owned(),
+            username: username.to_owned(),
+        },
+    );
+    info!("'{username}' joined '{room}'");
+    Reply::Ok
+}
+
+fn handle_leave(
+    con: &mut redis::Connection,
+    pub_sock: &zmq::Socket,
+    username: &str,
+    room: &str,
+) -> Reply {
+    let _: () = con
+        .srem(key_room_members(room), username)
+        .unwrap_or_else(|e| { error!("redis srem: {e}"); });
+    let _: () = con
+        .srem(key_user_rooms(username), room)
+        .unwrap_or_else(|e| { error!("redis srem: {e}"); });
+    publish_event(
+        pub_sock,
+        &Event::Left {
+            room: room.to_owned(),
+            username: username.to_owned(),
+        },
+    );
+    info!("'{username}' left '{room}'");
+    Reply::Ok
 }
 
 fn main() {
