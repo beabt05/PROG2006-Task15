@@ -1,93 +1,262 @@
-# task15
+# TASK 15 - Distributed Chat in Rust with ZeroMQ and Redis
 
 
+## Quick start
 
-## Getting started
-
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+### Setup requirments
 
 ```
-cd existing_repo
-git remote add origin https://git.gvk.idi.ntnu.no/course/prog2006/prog2006-2026-workspace/beabt/task15.git
-git branch -M main
-git push -uf origin main
+# macOS
+brew install zmq redis
+
+# Debian / Ubuntu
+sudo apt install libzmq3-dev redis-server
 ```
 
-## Integrate with your tools
+Start Redis:
 
-* [Set up project integrations](https://git.gvk.idi.ntnu.no/course/prog2006/prog2006-2026-workspace/beabt/task15/-/settings/integrations)
+```bash
+redis-server &
+```
 
-## Collaborate with your team
+Build everything:
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+```bash
+cargo build
+```
 
-## Test and Deploy
+Run the broker:
 
-Use the built-in continuous integration in GitLab.
+```bash
+cargo run --bin broker
+# or with custom addresses:
+cargo run --bin broker -- \
+  --rep-addr tcp://*:5555 \
+  --pub-addr tcp://*:5556 \
+  --redis-url redis://127.0.0.1:6379/ \
+  --presence-ttl 30
+```
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+Run a client:
 
-***
+```bash
+cargo run --bin client -- --username alice
+# or point at a remote broker:
+cargo run --bin client -- \
+  --username alice \
+  --rep-addr tcp://192.168.1.10:5555 \
+  --pub-addr tcp://192.168.1.10:5556
+```
 
-# Editing this README
+Run the end-to-end test suite (Redis must be running):
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```bash
+cargo test
+```
 
-## Suggestions for a good README
+Lint (must be clean):
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+```bash
+cargo clippy -- -D warnings
+```
 
-## Name
-Choose a self-explaining name for your project.
+---
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+## Client commands
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+| Command | Description |
+|---|---|
+| `/join <room>` | Join a room (creates it if needed) |
+| `/leave <room>` | Leave a room |
+| `/rooms` | List your current rooms |
+| `/users` | List all registered users |
+| `/history <room> [n]` | Fetch last n messages (default 20, max 100) |
+| `/msg <room> <text>` | Post to a specific room |
+| `/room <room>` | Set active room for bare text |
+| `/help` | Show help |
+| `/quit` | Exit |
+| `<text>` | Post to active room |
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+---
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+## Design decisions
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+### Wire encoding: JSON
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+**Choice:** JSON (via `serde_json`).
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+**Rationale:**  
+The two realistic options are JSON and a custom binary format.
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+- **Debuggability:** JSON frames can be inspected with `tcpdump` or a simple `println!`. A custom binary format requires a separate decoder to inspect traffic. For a group exercise where interoperability between different students' brokers is the primary goal, this matters greatly.
+- **Interoperability:** Every group member must be able to connect their client to any other member's broker. JSON is self-describing — a new field added by one student does not break another student's parser, because `serde_json` ignores unknown fields by default. A custom binary format breaks the moment anyone adds or reorders a field.
+- **Implementation cost:** JSON with `serde`/`serde_json` is essentially zero-cost to implement. A custom binary format requires writing and maintaining a codec on both sides.
+- **Performance:** Not a concern here. Message volume is tiny. JSON serialization overhead is irrelevant.
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+Custom binary formats win when throughput or payload size is critical. Neither applies here.
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+---
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+### ZMQ socket patterns
 
-## License
-For open source projects, say how it is licensed.
+#### Client → Broker: REQ / REP
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+Each client command is a synchronous request/reply: the client sends one frame, the broker replies with one frame, then the cycle repeats.
+
+REQ/REP is the correct pattern because:
+
+- Commands have exactly one response (e.g. `REGISTER` → `OK` or `ERR`).
+- The client must wait for acknowledgement before proceeding.
+- It naturally enforces back-pressure: the client cannot flood the broker.
+
+Why not the others?
+
+- **PUSH/PULL:** fire-and-forget; client cannot receive a reply.
+- **ROUTER/DEALER:** correct for multiplexed async pipelines, but adds complexity without benefit for a simple command/reply protocol.
+- **PUB/SUB:** one-directional broadcast; cannot carry replies.
+
+#### Broker → Clients: PUB / SUB
+
+Events (messages posted, users joining/leaving, presence evictions) must be broadcast to all interested clients without the broker knowing who is connected.
+
+PUB/SUB is the correct pattern because:
+
+- The broker does not need to track subscriber identities — it just publishes to a topic.
+- Clients subscribe to exactly the room names they are in, filtering at the ZMQ level.
+- New subscribers can connect and disconnect at any time without the broker changing state.
+
+The PUB frame format is `ROOM_NAME\nJSON_EVENT\n`. ZMQ's prefix-matching subscription mechanism routes only the relevant rooms to each client.
+
+Why not the others?
+
+- **PUSH/PULL:** distributes round-robin to workers; cannot broadcast the same message to multiple recipients.
+- **REQ/REP:** the broker would need to know all client addresses in advance.
+- **ROUTER/DEALER:** requires the broker to maintain a list of connected clients, breaking the stateless property.
+
+---
+
+### Redis schema
+
+All shared state lives in Redis. The broker is stateless beyond its ZMQ sockets.
+
+| Key | Type | Contents |
+|---|---|---|
+| `chat:users` | HASH | `username → last_seen_unix_secs` |
+| `chat:presence:<username>` | STRING | `"1"` with TTL = `--presence-ttl` seconds |
+| `chat:room:<room>:members` | SET | Set of usernames currently in the room |
+| `chat:user:<username>:rooms` | SET | Set of rooms the user is currently in |
+| `chat:room:<room>:history` | LIST | JSON-encoded messages, right = newest |
+
+**Why these types?**
+
+- **HASH for users:** `HGETALL` returns all users in one round-trip. `HEXISTS` checks membership in O(1).
+- **STRING with TTL for presence:** Redis's built-in key expiry is the simplest possible presence mechanism. No background job is needed to remove stale entries — Redis does it automatically.
+- **SET for room members and user rooms:** Sets give O(1) `SADD`, `SREM`, `SISMEMBER`, and `SMEMBERS`. Both directions (room→users, user→rooms) are stored so either lookup is efficient.
+- **LIST for history:** `RPUSH` appends to the right; `LRANGE -N -1` retrieves the last N entries; `LTRIM -100 -1` caps the list at 100 entries.
+
+---
+
+### Command set
+
+All frames are JSON objects. Requests include a `"cmd"` field; replies include a `"status"` field; events include an `"event"` field.
+
+#### Requests (client → broker)
+
+| `cmd` | Fields | Description |
+|---|---|---|
+| `REGISTER` | `username: String` | Register a new user. Fails if taken. |
+| `JOIN` | `username, room: String` | Join a room. Creates it implicitly. |
+| `LEAVE` | `username, room: String` | Leave a room. |
+| `POST` | `username, room, text: String` | Post a message. User must be a member. |
+| `LIST_USERS` | _(none)_ | Return all registered users. |
+| `LIST_ROOMS` | `username: String` | Return rooms the user is in. |
+| `HISTORY` | `room: String, limit: u32` | Return last `limit` messages (≤ 100). |
+| `PING` | `username: String` | Refresh presence TTL. |
+
+#### Replies (broker → client)
+
+| `status` | Additional fields | Meaning |
+|---|---|---|
+| `OK` | _(none)_ | Command succeeded. |
+| `OK_USERS` | `users: [{username, last_seen}]` | Reply to LIST_USERS. |
+| `OK_ROOMS` | `rooms: [String]` | Reply to LIST_ROOMS. |
+| `OK_HISTORY` | `messages: [{username, text, ts}]` | Reply to HISTORY. |
+| `ERR` | `reason: String` | Command failed. Human-readable reason. |
+
+#### Events (broker → clients via PUB)
+
+PUB frame: `ROOM_NAME\n` + JSON on the next line.
+
+| `event` | Fields | Description |
+|---|---|---|
+| `MESSAGE` | `room, username, text: String; ts: u64` | A message was posted. |
+| `JOINED` | `room, username: String` | A user joined the room. |
+| `LEFT` | `room, username: String` | A user left the room. |
+| `EVICTED` | `room, username: String` | A user was evicted by presence expiry. |
+
+---
+
+### Presence semantics
+
+**Mechanism:** When a user joins or posts, the broker sets a Redis key `chat:presence:<username>` with a TTL of `--presence-ttl` seconds (default 30). The client sends a `PING` every `--ping-interval` seconds (default 10) to renew the TTL.
+
+**Detection:** The broker runs a sweep every 5 seconds. For every registered user it checks `EXISTS chat:presence:<username>`. If the key is absent, the user's TTL has elapsed. The broker then:
+
+1. Removes the user from all their room membership sets.
+2. Clears the user's room list.
+3. Publishes an `EVICTED` event to each affected room.
+
+**Threshold:** 30 seconds (configurable). With a 10 s ping interval, clients get at least two missed pings before eviction. This tolerates short network hiccups without false positives.
+
+**Limitation:** The user remains in `chat:users` after eviction — registration is persistent, presence is ephemeral. They must `/join` rooms again after reconnecting.
+
+---
+
+### History semantics
+
+- **Capacity:** The last **100 messages per room** are kept (`LTRIM` enforces this on every `POST`).
+- **New joiners:** Any user can call `HISTORY` on any room regardless of membership. History is not secret — restricting it would require extra access-control logic with no clear benefit.
+- **Persistence:** History survives broker restarts (it lives in Redis). It does not survive `FLUSHDB`.
+
+---
+
+### Error handling
+
+| Situation | Client behaviour |
+|---|---|
+| Broker unreachable at startup | Print error, exit with code 1. |
+| Broker does not reply within 5 s | Print error message, continue. |
+| `ERR` reply from broker | Print `"Error: <reason>"`, continue. |
+| Non-UTF-8 frame | Log and skip. |
+| Heartbeat failure | Log warning, try again next interval. |
+
+---
+
+## Repository structure
+
+```
+.
+├── Cargo.toml    
+├── protocol/           
+│   └── src/lib.rs
+├── broker/
+│   ├── src/main.rs     
+│   └── tests/e2e.rs    
+├── client/
+│   └── src/main.rs     
+└── README.md
+```
+
+---
+
+## Crate versions
+
+| Crate | Version | Purpose |
+|---|---|---|
+| `zmq` | 0.10 | ZeroMQ bindings (sync) |
+| `redis` | 0.25 | Redis client (blocking API) |
+| `clap` | 4.6 | CLI argument parsing |
+| `serde` | 1 | Serialization framework |
+| `serde_json` | 1.0 | JSON encoding |
+| `log` | 0.4 | Logging facade |
+| `env_logger` | 0.11 | Stderr logger backend |
